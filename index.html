@@ -1,0 +1,884 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Math Monster - Online Multiplication Game</title>
+    <!-- Load Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Load Firebase/Firestore and Auth -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { 
+            getFirestore, doc, setDoc, getDoc, onSnapshot, collection, query, limit, setLogLevel,
+            updateDoc, arrayUnion, arrayRemove, orderBy
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        
+        // Log levels for debugging (optional but helpful)
+        setLogLevel('Debug');
+        
+        // --- GLOBAL FIREBASE VARIABLES (Mandatory) ---
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : { /* Mock config */ };
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let app, db, auth;
+        let globalUserId = null;
+        let globalUserName = "Player"; // Default user name
+        let isFirebaseReady = false;
+
+        // --- Tone.js (Sound Effects) ---
+        window.Tone = window.Tone || {}; 
+        
+        const synth = new Tone.PolySynth(Tone.Synth, {
+            oscillator: { type: "sine" },
+            envelope: { release: 0.1 }
+        }).toDestination();
+        
+        const drum = new Tone.MembraneSynth({
+            envelope: {
+                attack: 0.01,
+                decay: 0.4,
+                sustain: 0.01,
+                release: 0.5,
+            }
+        }).toDestination();
+
+        const playCorrectSound = () => {
+            Tone.start();
+            synth.triggerAttackRelease(["C5", "E5", "G5"], "8n");
+        };
+
+        const playIncorrectSound = () => {
+            Tone.start();
+            drum.triggerAttackRelease("C2", "8n", "+0.05");
+        };
+        
+        const playDingSound = () => {
+            Tone.start();
+            synth.triggerAttackRelease("G4", "16n");
+        };
+        
+        window.playDingSound = playDingSound;
+
+        // --- APP STATE ---
+        let state = {
+            screen: 'HOME_SCREEN',
+            currentTable: 1,
+            quizMode: 'MULTIPLE_CHOICE',
+            questions: [],
+            currentQuestionIndex: 0,
+            score: 0,
+            quizTotal: 10,
+            progress: {}, // Private user progress data
+            onlineUsers: [], // Public list of users
+            chatMessages: [] // Public chat/challenge messages
+        };
+
+        const SCREENS = {
+            HOME_SCREEN: 'home-screen',
+            TABLE_SELECT_SCREEN: 'table-select-screen',
+            QUIZ_SCREEN: 'quiz-screen',
+            RESULTS_SCREEN: 'results-screen',
+            PARENT_SCREEN: 'parent-screen',
+            PIN_SCREEN: 'pin-screen',
+            LOBBY_SCREEN: 'lobby-screen' // New Screen
+        };
+
+        const MASCOT_MESSAGES = {
+            HOME: "Ready to learn? Pick a table!",
+            ENCOURAGE: ["You're doing great!", "Keep up the excellent work!", "Wow, smart kid!", "Almost there!", "Math is fun!"],
+            CORRECT: "Awesome! That's right!",
+            INCORRECT: "Oops, try again next time!",
+            RESULTS_HIGH: "Fantastic! You earned all the stars!",
+            RESULTS_MID: "Great effort! Try again for a perfect score!",
+            RESULTS_LOW: "Keep practicing! You'll get better!",
+            LOBBY: "Say hi to your friends or send a challenge!" // New Message
+        };
+
+        // --- FIREBASE PATHS & LOGIC ---
+
+        // 1. Private User Progress Path
+        const getProgressDocRef = (userId) => {
+            const path = `/artifacts/${appId}/users/${userId}/progress`;
+            return doc(db, path, 'tables');
+        };
+
+        // 2. Public Online User List Path (to find other users)
+        const getOnlineUsersCollectionRef = () => {
+            return collection(db, `/artifacts/${appId}/public/data/online_users`);
+        };
+        
+        // 3. Public Chat/Challenge Path (simple message board)
+        const getChatDocRef = () => {
+            return doc(db, `/artifacts/${appId}/public/data/chat`, 'main_chat');
+        };
+
+        const initializeProgress = async (userId) => {
+            const docRef = getProgressDocRef(userId);
+            const docSnap = await getDoc(docRef);
+
+            if (!docSnap.exists()) {
+                const initialData = { parentPin: '1234', userName: globalUserName };
+                for (let i = 1; i <= 12; i++) {
+                    initialData[`table_${i}`] = { completed: false, accuracy: 0.0, highScore: 0, totalAttempts: 0 };
+                }
+                await setDoc(docRef, initialData);
+                return initialData;
+            } else {
+                const data = docSnap.data();
+                globalUserName = data.userName || `Player ${userId.substring(0, 4)}`;
+                return data;
+            }
+        };
+
+        const setupProgressListener = (userId) => {
+            const docRef = getProgressDocRef(userId);
+            return onSnapshot(docRef, (doc) => {
+                if (doc.exists()) {
+                    state.progress = doc.data();
+                    globalUserName = state.progress.userName || globalUserName;
+                    renderScreen();
+                }
+            }, (error) => {
+                console.error("Error listening to progress:", error);
+            });
+        };
+        
+        // New: Listen for other online users
+        const setupOnlineUserListener = () => {
+            const colRef = getOnlineUsersCollectionRef();
+            // Note: Cannot use orderBy on public data without index, but we limit for simplicity
+            return onSnapshot(colRef, (snapshot) => {
+                state.onlineUsers = [];
+                snapshot.forEach(doc => {
+                    const data = doc.data();
+                    if (data.userId !== globalUserId) { // Don't list self
+                        state.onlineUsers.push(data);
+                    }
+                });
+                renderScreen();
+            }, (error) => {
+                console.error("Error listening to online users:", error);
+            });
+        };
+        
+        // New: Listen for chat/challenge messages
+        const setupChatListener = () => {
+             const docRef = getChatDocRef();
+             return onSnapshot(docRef, (doc) => {
+                 if (doc.exists()) {
+                     // IMPORTANT: Firestore allows storing arrayUnion/Remove. We rely on the chat being an array.
+                     // Max 10 messages for simplicity and document size
+                     state.chatMessages = doc.data().messages ? doc.data().messages.slice(-10) : [];
+                     renderScreen();
+                 }
+             }, (error) => {
+                 console.error("Error listening to chat:", error);
+             });
+        };
+        
+        const sendChatMessage = async (messageText) => {
+            if (!globalUserId || !messageText.trim()) return;
+            const docRef = getChatDocRef();
+            
+            const message = {
+                senderId: globalUserId,
+                senderName: globalUserName,
+                text: messageText,
+                timestamp: Date.now()
+            };
+            
+            try {
+                 await updateDoc(docRef, {
+                    messages: arrayUnion(message)
+                 });
+                 // To prevent the document from growing infinitely, we'll try to prune it occasionally (on send)
+                 const docSnap = await getDoc(docRef);
+                 const currentMessages = docSnap.data().messages || [];
+                 if (currentMessages.length > 15) { // If it gets too long, truncate it
+                      const truncatedMessages = currentMessages.slice(-10);
+                      await setDoc(docRef, { messages: truncatedMessages }, { merge: false });
+                 }
+            } catch (e) {
+                console.error("Error sending chat message:", e);
+                // If doc doesn't exist, create it.
+                if (e.code === 'not-found') {
+                    await setDoc(docRef, { messages: [message] });
+                }
+            }
+        };
+
+
+        const updateTableProgress = async (table, newScore) => {
+            if (!globalUserId) return;
+            const docRef = getProgressDocRef(globalUserId);
+
+            const tableKey = `table_${table}`;
+            const currentData = state.progress[tableKey] || { completed: false, accuracy: 0.0, highScore: 0, totalAttempts: 0 };
+            
+            const newHighScore = Math.max(currentData.highScore, newScore);
+            const newTotalAttempts = (currentData.totalAttempts || 0) + 1;
+            const newAccuracy = newScore / state.quizTotal; 
+            
+            const updatedData = {
+                completed: newHighScore === state.quizTotal,
+                highScore: newHighScore,
+                accuracy: newAccuracy,
+                totalAttempts: newTotalAttempts
+            };
+            
+            try {
+                await setDoc(docRef, { [tableKey]: updatedData }, { merge: true });
+            } catch (e) {
+                console.error("Error updating document: ", e);
+            }
+        };
+        
+        // New: Save user's presence publicly
+        const registerOnlineUser = async (userId, userName) => {
+            if (!userId) return;
+            const docRef = doc(getOnlineUsersCollectionRef(), userId);
+            try {
+                 await setDoc(docRef, { 
+                     userId: userId, 
+                     userName: userName, 
+                     lastActive: Date.now() 
+                 }, { merge: true });
+            } catch (e) {
+                console.error("Error registering user online:", e);
+            }
+        };
+
+        const setupFirebase = async () => {
+            try {
+                app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+                
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+
+                onAuthStateChanged(auth, async (user) => {
+                    if (user) {
+                        globalUserId = user.uid;
+                        const data = await initializeProgress(globalUserId);
+                        // Update public name if we just pulled it from private data
+                        globalUserName = data.userName || `Player ${globalUserId.substring(0, 4)}`;
+                        
+                        // Register public presence
+                        await registerOnlineUser(globalUserId, globalUserName);
+                        
+                        setupProgressListener(globalUserId);
+                        setupOnlineUserListener();
+                        setupChatListener();
+                        
+                        isFirebaseReady = true;
+                        renderScreen();
+                    } else {
+                        globalUserId = null;
+                        state.progress = {};
+                        isFirebaseReady = true;
+                        renderScreen();
+                    }
+                });
+
+            } catch (e) {
+                console.error("Firebase setup failed:", e);
+                isFirebaseReady = true;
+                renderScreen();
+            }
+        };
+        
+        // --- GAME LOGIC (Unchanged) ---
+
+        const generateQuestion = (table, isSpeed) => {
+            const factor2 = Math.floor(Math.random() * 12) + 1;
+            const answer = table * factor2;
+            
+            let options = new Set([answer]);
+            while (options.size < 4) {
+                let wrongAnswer;
+                do {
+                    wrongAnswer = answer + Math.floor(Math.random() * 5) * (Math.random() > 0.5 ? 1 : -1);
+                } while (wrongAnswer === answer || wrongAnswer < 1 || wrongAnswer > 144 || options.has(wrongAnswer));
+                options.add(wrongAnswer);
+            }
+
+            const optionsArray = Array.from(options);
+            for (let i = optionsArray.length - 1; i > 0; i--) {
+                const j = Math.floor(Math.random() * (i + 1));
+                [optionsArray[i], optionsArray[j]] = [optionsArray[j], optionsArray[i]];
+            }
+
+            return {
+                factor1: table,
+                factor2: factor2,
+                question: `${table} x ${factor2}`,
+                answer: answer,
+                options: optionsArray
+            };
+        };
+
+        const startQuiz = (table, mode) => {
+            state.currentTable = table;
+            state.quizMode = mode;
+            state.questions = [];
+            state.score = 0;
+            state.currentQuestionIndex = 0;
+
+            for (let i = 0; i < state.quizTotal; i++) {
+                state.questions.push(generateQuestion(table, mode === 'SPEED_QUIZ'));
+            }
+            
+            navigateTo('QUIZ_SCREEN');
+        };
+
+        const submitAnswer = (selectedAnswer) => {
+            const currentQuestion = state.questions[state.currentQuestionIndex];
+            const isCorrect = parseInt(selectedAnswer) === currentQuestion.answer;
+
+            if (isCorrect) {
+                state.score++;
+                currentQuestion.correct = true;
+                playCorrectSound();
+                setMascotMessage('CORRECT');
+            } else {
+                currentQuestion.correct = false;
+                playIncorrectSound();
+                setMascotMessage('INCORRECT');
+            }
+
+            setTimeout(() => {
+                state.currentQuestionIndex++;
+                if (state.currentQuestionIndex >= state.quizTotal) {
+                    endQuiz();
+                } else {
+                    setMascotMessage('ENCOURAGE', true);
+                    renderQuizScreen();
+                }
+            }, 500);
+        };
+
+        const endQuiz = () => {
+            updateTableProgress(state.currentTable, state.score);
+            navigateTo('RESULTS_SCREEN');
+        };
+        
+        // --- UI RENDERING (Modified) ---
+
+        const mainContainer = document.getElementById('app-container');
+        const mascotContainer = document.getElementById('mascot-container');
+
+        const setMascotMessage = (type, random = false) => {
+            let message = MASCOT_MESSAGES[type] || MASCOT_MESSAGES.HOME;
+            if (type === 'ENCOURAGE' && random) {
+                message = MASCOT_MESSAGES.ENCOURAGE[Math.floor(Math.random() * MASCOT_MESSAGES.ENCOURAGE.length)];
+            }
+            
+            let iconClass = 'text-green-500';
+            let iconCode = 'M8 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM8 0a8 8 0 1 0 0 16A8 8 0 0 0 8 0z'; 
+
+            if (type === 'CORRECT') {
+                iconClass = 'text-yellow-500 animate-bounce';
+                iconCode = 'M14 6a6 6 0 0 0-12 0 6 6 0 0 0 12 0zM8 0a8 8 0 1 0 0 16A8 8 0 0 0 8 0z';
+            } else if (type === 'INCORRECT') {
+                iconClass = 'text-red-500 animate-pop';
+            }
+
+            mascotContainer.innerHTML = `
+                <div class="flex items-center space-x-3 p-3 bg-white rounded-xl shadow-lg border-2 border-gray-100 transition duration-300">
+                    <svg class="w-10 h-10 ${iconClass} transition duration-300" viewBox="0 0 16 16" fill="currentColor" xmlns="http://www.w3.org/2000/svg">
+                        <path d="${iconCode}" />
+                    </svg>
+                    <p class="text-gray-700 font-semibold">${message}</p>
+                </div>
+            `;
+        };
+        
+        const addBounceClass = (element) => {
+            element.classList.add('animate-pop');
+            setTimeout(() => {
+                element.classList.remove('animate-pop');
+            }, 500);
+        };
+
+        const renderHome = () => {
+            setMascotMessage('HOME');
+            mainContainer.innerHTML = `
+                <div class="space-y-6">
+                    <h1 class="text-5xl font-extrabold text-blue-800 animate-pop">Math Monster</h1>
+                    <p class="text-xl text-gray-600">Welcome back, <span class="font-bold text-green-600">${globalUserName}</span>!</p>
+
+                    <button onclick="window.appFunctions.navigateTo('TABLE_SELECT_SCREEN')"
+                        class="w-full px-8 py-4 text-2xl font-bold text-white bg-green-500 rounded-xl shadow-lg hover:bg-green-600 transition duration-300 transform hover:scale-105">
+                        Start Learning Tables
+                    </button>
+                    
+                    <button onclick="window.appFunctions.navigateTo('LOBBY_SCREEN')"
+                        class="w-full px-8 py-4 text-2xl font-bold text-white bg-red-500 rounded-xl shadow-lg hover:bg-red-600 transition duration-300 transform hover:scale-105">
+                        Play Online! 🌐
+                    </button>
+                    
+                    <button onclick="window.appFunctions.navigateTo('PIN_SCREEN')"
+                        class="w-full px-8 py-3 text-lg font-semibold text-blue-700 bg-blue-100 rounded-xl hover:bg-blue-200 transition duration-300">
+                        Parent Mode
+                    </button>
+                    <div class="text-sm text-gray-400">Your User ID: ${globalUserId}</div>
+                </div>
+            `;
+        };
+        
+        const renderLobbyScreen = () => {
+            setMascotMessage('LOBBY');
+            
+            const onlineList = state.onlineUsers.length > 0
+                ? state.onlineUsers.map(user => `
+                    <li class="flex justify-between items-center p-3 bg-white border border-blue-200 rounded-lg shadow-sm">
+                        <span class="font-semibold text-blue-700">${user.userName}</span>
+                        <button onclick="window.appFunctions.sendChallenge('${user.userName}')" 
+                            class="px-3 py-1 text-sm bg-yellow-400 text-gray-800 font-bold rounded-lg hover:bg-yellow-500 transition">
+                            Challenge!
+                        </button>
+                    </li>
+                  `).join('')
+                : '<p class="text-center text-gray-500 py-4">No other players online right now.</p>';
+                
+            const chatLog = state.chatMessages.map(msg => {
+                const isMine = msg.senderId === globalUserId;
+                const alignment = isMine ? 'justify-end' : 'justify-start';
+                const bgColor = isMine ? 'bg-green-100' : 'bg-blue-100';
+                const nameText = isMine ? 'You' : msg.senderName;
+                
+                let messageText = msg.text;
+                if (messageText.startsWith("CHALLENGE:")) {
+                    messageText = `🎯 ${messageText.substring(10)}!`;
+                }
+
+                return `
+                    <div class="flex ${alignment} mb-2">
+                        <div class="max-w-xs p-3 rounded-xl ${bgColor} shadow-sm text-sm">
+                            <span class="font-bold block">${nameText}</span>
+                            <p>${messageText}</p>
+                        </div>
+                    </div>
+                `;
+            }).join('');
+            
+            mainContainer.innerHTML = `
+                <h2 class="text-3xl font-bold text-red-700 mb-6">🌐 Online Lobby</h2>
+                
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-6">
+                    <!-- Online Users List -->
+                    <div class="md:col-span-1 bg-white p-4 rounded-xl shadow-lg h-96 overflow-y-auto border-4 border-blue-400">
+                        <h3 class="text-xl font-bold text-blue-700 mb-3">Other Learners (${state.onlineUsers.length})</h3>
+                        <ul class="space-y-2">
+                            ${onlineList}
+                        </ul>
+                    </div>
+                    
+                    <!-- Chat/Challenge Board -->
+                    <div class="md:col-span-2 bg-white p-4 rounded-xl shadow-lg flex flex-col h-96 border-4 border-green-400">
+                        <h3 class="text-xl font-bold text-green-700 mb-3">Challenge Board</h3>
+                        <div id="chat-messages" class="flex-grow overflow-y-auto mb-3 p-2 bg-gray-50 rounded-lg">
+                            ${chatLog}
+                        </div>
+                        <div class="flex space-x-2">
+                            <input type="text" id="chat-input" placeholder="Say hi or send a challenge..." 
+                                class="flex-grow p-2 border border-gray-300 rounded-lg focus:border-green-500"
+                                onkeypress="if(event.key === 'Enter') window.appFunctions.sendChatMessageFromInput()" />
+                            <button onclick="window.appFunctions.sendChatMessageFromInput()"
+                                class="px-4 py-2 bg-green-500 text-white font-bold rounded-xl hover:bg-green-600 transition">
+                                Send
+                            </button>
+                        </div>
+                    </div>
+                </div>
+
+                <button onclick="window.appFunctions.navigateTo('HOME_SCREEN')"
+                    class="mt-6 px-4 py-2 text-md font-semibold text-gray-700 bg-gray-200 rounded-xl hover:bg-gray-300 transition duration-300">
+                    Back to Home
+                </button>
+            `;
+            // Scroll chat to bottom
+            const chatDiv = document.getElementById('chat-messages');
+            if (chatDiv) chatDiv.scrollTop = chatDiv.scrollHeight;
+        };
+        
+        const sendChallenge = (recipientName) => {
+            const message = `CHALLENGE: ${globalUserName} challenges you to a Table ${Math.floor(Math.random() * 12) + 1} speed round!`;
+            sendChatMessage(message);
+        };
+        
+        const sendChatMessageFromInput = () => {
+            const input = document.getElementById('chat-input');
+            const text = input.value;
+            if (text) {
+                sendChatMessage(text);
+                input.value = '';
+                playDingSound();
+            }
+        };
+
+        const renderTableSelect = () => {
+             // ... (Table Select screen logic - Unchanged for brevity) ...
+            setMascotMessage('HOME');
+            let tableGrid = '<div class="grid grid-cols-4 sm:grid-cols-6 gap-3 p-4">';
+            
+            for (let i = 1; i <= 12; i++) {
+                const tableKey = `table_${i}`;
+                const tableProgress = state.progress[tableKey];
+                const isCompleted = tableProgress && tableProgress.completed;
+                const progressClass = isCompleted ? 'bg-green-500 hover:bg-green-600' : 'bg-yellow-400 hover:bg-yellow-500';
+                const textColor = isCompleted ? 'text-white' : 'text-gray-800';
+                const shadow = isCompleted ? 'shadow-green-300' : 'shadow-yellow-300';
+
+                tableGrid += `
+                    <button onclick="window.appFunctions.startQuiz(${i}, 'MULTIPLE_CHOICE')"
+                        class="aspect-square flex flex-col items-center justify-center p-2 rounded-xl text-3xl font-black ${textColor} ${progressClass} shadow-md ${shadow} transition duration-300 transform hover:scale-105 animate-pop">
+                        ${i}
+                        <span class="text-xs font-medium mt-1">${isCompleted ? 'Done!' : 'Practice'}</span>
+                    </button>
+                `;
+            }
+            tableGrid += '</div>';
+
+            mainContainer.innerHTML = `
+                <h2 class="text-3xl font-bold text-blue-700 mb-4">Choose Your Table</h2>
+                ${tableGrid}
+                <button onclick="window.appFunctions.navigateTo('HOME_SCREEN')"
+                    class="mt-6 px-4 py-2 text-md font-semibold text-gray-700 bg-gray-200 rounded-xl hover:bg-gray-300 transition duration-300">
+                    Back to Home
+                </button>
+            `;
+        };
+
+        const renderQuizScreen = () => {
+            // ... (Quiz screen logic - Unchanged for brevity) ...
+             const current = state.questions[state.currentQuestionIndex];
+            if (!current) { return; }
+
+            const isAnswered = current.correct !== undefined;
+            const statusClass = isAnswered ? (current.correct ? 'bg-green-100 border-green-500' : 'bg-red-100 border-red-500') : 'bg-white border-gray-200';
+
+            mainContainer.innerHTML = `
+                <div class="text-center space-y-8">
+                    <p class="text-2xl font-bold text-gray-600">Question ${state.currentQuestionIndex + 1} of ${state.quizTotal}</p>
+                    <div class="p-8 rounded-2xl shadow-xl ${statusClass} border-4 transition duration-300">
+                        <h2 class="text-7xl font-extrabold text-blue-800">
+                            ${current.factor1} x ${current.factor2}
+                        </h2>
+                        <h3 class="text-4xl text-gray-500 mt-2">= ?</h3>
+                    </div>
+
+                    <div class="grid grid-cols-2 gap-4">
+                        ${current.options.map(option => `
+                            <button onclick="window.appFunctions.submitAnswer(${option})"
+                                ${isAnswered ? 'disabled' : ''}
+                                class="option-button w-full py-4 text-3xl font-bold text-white bg-blue-500 rounded-xl shadow-lg hover:bg-blue-600 transition duration-300 transform hover:scale-105 disabled:opacity-50 disabled:cursor-not-allowed">
+                                ${option}
+                            </button>
+                        `).join('')}
+                    </div>
+
+                    <p class="text-sm text-gray-400 mt-4">Table ${state.currentTable} Practice</p>
+                </div>
+            `;
+            if(isAnswered && current.correct) {
+                 const currentCorrectAnswer = current.answer;
+                 const correctButton = mainContainer.querySelector(`.option-button[onclick$='submitAnswer(${currentCorrectAnswer})']`);
+                 if (correctButton) {
+                    addBounceClass(correctButton);
+                 }
+            }
+        };
+
+        const renderResultsScreen = () => {
+            // ... (Results screen logic - Unchanged for brevity) ...
+            const total = state.quizTotal;
+            const score = state.score;
+            const percentage = score / total;
+            
+            let message, starCount;
+            let starColor = 'text-gray-300';
+            let messageType = 'RESULTS_LOW';
+            
+            if (percentage === 1) {
+                starCount = 3;
+                message = MASCOT_MESSAGES.RESULTS_HIGH;
+                starColor = 'text-yellow-500';
+                messageType = 'RESULTS_HIGH';
+            } else if (percentage >= 0.7) {
+                starCount = 2;
+                message = MASCOT_MESSAGES.RESULTS_MID;
+                starColor = 'text-yellow-500';
+                messageType = 'RESULTS_MID';
+            } else {
+                starCount = 1;
+                message = MASCOT_MESSAGES.RESULTS_LOW;
+                messageType = 'RESULTS_LOW';
+            }
+            
+            setMascotMessage(messageType);
+            
+            const starsHtml = Array(3).fill(0).map((_, i) => `
+                <svg class="w-16 h-16 inline-block mx-1 ${i < starCount ? starColor + ' animate-pop' : 'text-gray-300'}" fill="currentColor" viewBox="0 0 20 20" xmlns="http://www.w3.org/2000/svg">
+                    <path d="M9.049.75l2.67 5.405 5.96.868-4.314 4.207 1.018 5.945L10 15.222l-5.383 2.833 1.018-5.945L.411 7.023l5.96-.868L9.049.75z"/>
+                </svg>
+            `).join('');
+
+            mainContainer.innerHTML = `
+                <div class="text-center space-y-6">
+                    <h2 class="text-4xl font-extrabold text-green-600">Level Complete!</h2>
+                    
+                    <div class="py-4">
+                        ${starsHtml}
+                    </div>
+
+                    <p class="text-6xl font-black text-blue-800">${score}/${total}</p>
+                    <p class="text-xl text-gray-600">${message}</p>
+
+                    <div class="pt-4 space-y-3">
+                        <button onclick="window.appFunctions.navigateTo('TABLE_SELECT_SCREEN')"
+                            class="w-full px-8 py-4 text-xl font-bold text-white bg-blue-500 rounded-xl shadow-lg hover:bg-blue-600 transition duration-300 transform hover:scale-105">
+                            Pick Another Table
+                        </button>
+                        <button onclick="window.appFunctions.navigateTo('LOBBY_SCREEN')"
+                            class="w-full px-8 py-3 text-lg font-semibold text-red-700 bg-red-200 rounded-xl hover:bg-red-300 transition duration-300">
+                            Go to Lobby
+                        </button>
+                    </div>
+                </div>
+            `;
+        };
+        
+        const renderParentScreen = () => {
+            // ... (Parent screen logic - Unchanged for brevity) ...
+            const tableData = [];
+            let totalAccuracy = 0;
+            let tablesCompleted = 0;
+            
+            for (let i = 1; i <= 12; i++) {
+                const key = `table_${i}`;
+                const data = state.progress[key] || { completed: false, accuracy: 0.0, highScore: 0, totalAttempts: 0 };
+                tableData.push({
+                    table: i,
+                    completed: data.completed,
+                    accuracy: (data.accuracy * 100).toFixed(0),
+                    attempts: data.totalAttempts,
+                    highScore: data.highScore
+                });
+                totalAccuracy += data.accuracy;
+                if (data.completed) tablesCompleted++;
+            }
+            
+            const overallAccuracy = (totalAccuracy / 12 * 100).toFixed(0);
+
+            let tableRows = tableData.map(d => `
+                <tr class="border-b hover:bg-gray-50 ${d.completed ? 'bg-green-50' : ''}">
+                    <td class="px-6 py-3 font-medium text-gray-900">${d.table}x</td>
+                    <td class="px-6 py-3">${d.highScore}/${state.quizTotal}</td>
+                    <td class="px-6 py-3">${d.accuracy}%</td>
+                    <td class="px-6 py-3">${d.attempts}</td>
+                    <td class="px-6 py-3">${d.completed ? '✅' : '❌'}</td>
+                </tr>
+            `).join('');
+            
+            mainContainer.innerHTML = `
+                <h2 class="text-3xl font-bold text-red-700 mb-6">🔒 Parent Mode Analytics</h2>
+                
+                <div class="grid grid-cols-2 gap-4 mb-8">
+                    <div class="p-4 bg-blue-100 rounded-xl shadow-md text-center">
+                        <p class="text-4xl font-black text-blue-800">${tablesCompleted}/12</p>
+                        <p class="text-lg text-blue-700">Tables Mastered</p>
+                    </div>
+                    <div class="p-4 bg-yellow-100 rounded-xl shadow-md text-center">
+                        <p class="text-4xl font-black text-yellow-700">${overallAccuracy}%</p>
+                        <p class="text-lg text-yellow-600">Overall Accuracy</p>
+                    </div>
+                </div>
+
+                <div class="overflow-x-auto bg-white rounded-xl shadow-lg">
+                    <table class="min-w-full divide-y divide-gray-200">
+                        <thead class="bg-gray-50">
+                            <tr>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Table</th>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">High Score</th>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Avg. Acc.</th>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Attempts</th>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Mastered</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-gray-200">
+                            ${tableRows}
+                        </tbody>
+                    </table>
+                </div>
+
+                <p class="text-sm text-gray-400 mt-4">User ID: ${globalUserId}</p>
+                
+                <button onclick="window.appFunctions.navigateTo('HOME_SCREEN')"
+                    class="mt-6 px-4 py-2 text-md font-semibold text-gray-700 bg-gray-200 rounded-xl hover:bg-gray-300 transition duration-300">
+                    Exit Parent Mode
+                </button>
+            `;
+        };
+        
+        const renderPinScreen = () => {
+             // ... (PIN screen logic - Unchanged for brevity) ...
+            setMascotMessage('HOME');
+            mainContainer.innerHTML = `
+                <div class="text-center space-y-6">
+                    <h2 class="text-3xl font-bold text-red-700">Enter Parent PIN</h2>
+                    <p class="text-lg text-gray-600">The default PIN is: 1234</p>
+                    
+                    <input type="password" id="parent-pin" maxlength="4" placeholder="••••"
+                        class="w-40 text-center text-4xl p-3 border-4 border-yellow-400 rounded-xl focus:border-blue-500 transition duration-300 shadow-inner" />
+                        
+                    <div class="pt-4 space-y-3">
+                        <button onclick="window.appFunctions.checkPin()"
+                            class="w-full px-8 py-4 text-xl font-bold text-white bg-red-500 rounded-xl shadow-lg hover:bg-red-600 transition duration-300 transform hover:scale-105">
+                            Submit PIN
+                        </button>
+                        <button onclick="window.appFunctions.navigateTo('HOME_SCREEN')"
+                            class="w-full px-8 py-3 text-lg font-semibold text-gray-700 bg-gray-200 rounded-xl hover:bg-gray-300 transition duration-300">
+                            Cancel
+                        </button>
+                        <p id="pin-error" class="text-red-500 font-semibold hidden">Incorrect PIN. Please try again.</p>
+                    </div>
+                </div>
+            `;
+        };
+
+        const checkPin = () => {
+            const inputPin = document.getElementById('parent-pin').value;
+            const correctPin = state.progress.parentPin || '1234';
+            const errorElement = document.getElementById('pin-error');
+            
+            if (inputPin === correctPin) {
+                errorElement.classList.add('hidden');
+                navigateTo('PARENT_SCREEN');
+            } else {
+                errorElement.classList.remove('hidden');
+                document.getElementById('parent-pin').value = '';
+                mainContainer.classList.add('animate-shake');
+                setTimeout(() => mainContainer.classList.remove('animate-shake'), 500);
+                playIncorrectSound();
+            }
+        };
+
+        const renderLoading = () => {
+            mainContainer.innerHTML = `
+                <div class="text-center space-y-4">
+                    <div class="animate-spin rounded-full h-16 w-16 border-t-4 border-b-4 border-blue-500 mx-auto"></div>
+                    <p class="text-xl text-gray-600">Loading Math Monster...</p>
+                    <p class="text-sm text-gray-400">Securing your progress via cloud...</p>
+                </div>
+            `;
+        };
+
+        const navigateTo = (screen) => {
+            state.screen = screen;
+            renderScreen();
+        };
+
+        const renderScreen = () => {
+            if (!isFirebaseReady) {
+                renderLoading();
+                return;
+            }
+            
+            mainContainer.className = 'w-full max-w-lg p-6 bg-white rounded-3xl shadow-2xl transition duration-300';
+            
+            switch (state.screen) {
+                case 'HOME_SCREEN':
+                    renderHome();
+                    break;
+                case 'TABLE_SELECT_SCREEN':
+                    renderTableSelect();
+                    break;
+                case 'QUIZ_SCREEN':
+                    renderQuizScreen();
+                    break;
+                case 'RESULTS_SCREEN':
+                    renderResultsScreen();
+                    break;
+                case 'PARENT_SCREEN':
+                    renderParentScreen();
+                    break;
+                case 'PIN_SCREEN':
+                    renderPinScreen();
+                    break;
+                case 'LOBBY_SCREEN':
+                    renderLobbyScreen();
+                    break;
+                default:
+                    renderHome();
+            }
+        };
+
+        // Initialize Firebase and set up global access for HTML onClick handlers
+        window.appFunctions = {
+            navigateTo,
+            startQuiz,
+            submitAnswer,
+            checkPin,
+            sendChallenge,
+            sendChatMessageFromInput
+        };
+        
+        setupFirebase();
+
+    </script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.min.js"></script>
+
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;700;900&display=swap');
+        
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #F0F4F8;
+        }
+        
+        @keyframes pop {
+            0%, 100% { transform: scale(1); }
+            50% { transform: scale(1.05); }
+        }
+        .animate-pop {
+            animation: pop 0.5s ease-in-out;
+        }
+
+        @keyframes shake {
+            0%, 100% { transform: translateX(0); }
+            10%, 30%, 50%, 70%, 90% { transform: translateX(-5px); }
+            20%, 40%, 60%, 80% { transform: translateX(5px); }
+        }
+        .animate-shake {
+            animation: shake 0.5s ease-in-out;
+        }
+        
+    </style>
+</head>
+<body class="min-h-screen flex flex-col items-center justify-center p-4">
+
+    <!-- Mascot Area (Top Center) -->
+    <div id="mascot-container" class="mb-6">
+        <!-- Mascot content will be rendered here -->
+    </div>
+
+    <!-- Main Game Container -->
+    <div id="app-container" class="w-full max-w-lg p-6 bg-white rounded-3xl shadow-2xl transition duration-300">
+        <!-- Content will be rendered here by JavaScript -->
+    </div>
+
+    <!-- App Branding -->
+    <footer class="mt-6 text-sm text-gray-400">
+        &copy; Math Monster Academy
+    </footer>
+
+</body>
+</html>
